@@ -1,0 +1,175 @@
+Live Scoreboard API Architecture Flow Diagram
+==============================================
+
+SCORE UPDATE FLOW
+-----------------
+
+Client Application
+    |
+    | POST /api/score/update
+    | Authorization: Bearer <token>
+    | Body: {userId, scoreIncrement}
+    |
+    v
+[API Gateway / Load Balancer]
+    |
+    | Validate JWT
+    v
+[Authentication Middleware]
+    |
+    | Extract userId from token
+    v
+[Rate Limiter]
+    |
+    | Check rate limits
+    v
+[Request Validator]
+    |
+    | Validate request body
+    v
+[Score Update Handler]
+    |
+    | Begin Transaction
+    v
+[Database] -- Lock user row
+    |
+    | Read current score
+    v
+[Score Calculator] -- Calculate newScore = currentScore + scoreIncrement
+    |
+    | Update score in database
+    | Insert into score_history
+    v
+[Database] -- Commit Transaction
+    |
+    | Check if qualifies for top 10
+    v
+[Scoreboard Cache] -- Update if needed
+    |
+    | Trigger update event
+    v
+[WebSocket Service] -- Broadcast to all clients
+    |
+    | Return response
+    v
+Client receives 200 OK with {newScore, rank}
+
+
+SCOREBOARD RETRIEVAL FLOW
+--------------------------
+
+Client Application
+    |
+    | GET /api/scoreboard
+    |
+    v
+[API Gateway]
+    |
+    v
+[Scoreboard Handler]
+    |
+    | Check cache
+    v
+[Scoreboard Cache] -- Cache hit? (TTL: 5s)
+    |
+    | YES: Return cached data
+    | NO: Query database
+    v
+[Database] -- SELECT top 10 scores ORDER BY score DESC
+    |
+    | Join with users table
+    v
+[Scoreboard Cache] -- Update cache
+    |
+    | Return data
+    v
+Client receives scoreboard data
+
+
+WEBSOCKET CONNECTION FLOW
+--------------------------
+
+Client Application
+    |
+    | WS Connect + JWT token
+    |
+    v
+[WebSocket Server]
+    |
+    | Authenticate JWT
+    v
+[WebSocket Auth]
+    |
+    | Add to connection pool
+    v
+[Subscription Manager]
+    |
+    | Subscribe to scoreboard updates
+    v
+[Broadcast Group] -- Store connection
+    |
+    | [Wait for updates]
+    |
+    v
+On scoreboard update event:
+    |
+    | Get all connections from broadcast group
+    v
+[Message Broadcast] -- Send scoreboard_update event
+    |
+    v
+All connected clients receive update
+
+
+COMPONENT ARCHITECTURE
+-----------------------
+
+┌─────────────────┐
+│   Client Apps   │
+└────────┬────────┘
+         │
+         │ HTTPS/WSS
+         │
+┌────────▼────────────────────────┐
+│      API Gateway /             │
+│      Load Balancer              │
+└────────┬────────────────────────┘
+         │
+    ┌────┴────┬──────────┬─────────────┐
+    │         │          │             │
+┌───▼───┐ ┌──▼──────┐ ┌─▼────────┐ ┌──▼──────────┐
+│ Auth  │ │ Rate    │ │ Request  │ │ WebSocket   │
+│Module │ │ Limiter │ │ Validator│ │ Service     │
+└───┬───┘ └──┬──────┘ └─┬────────┘ └──┬──────────┘
+    │        │          │             │
+    └────────┴──────────┴─────────────┘
+                  │
+         ┌────────▼────────┐
+         │  Score Service  │
+         └────────┬────────┘
+                  │
+    ┌─────────────┼─────────────┐
+    │             │             │
+┌───▼───┐   ┌─────▼─────┐  ┌───▼──────┐
+│Cache  │   │ Database  │  │ Message  │
+│(Redis)│   │(PostgreSQL)│ │  Queue   │
+└───────┘   └───────────┘  └──────────┘
+
+
+DATA FLOW FOR TOP 10 UPDATE
+----------------------------
+
+1. Score update received
+2. Update user score in database
+3. Check if user is now in top 10:
+   a. Query current top 10
+   b. Compare new score with 10th place score
+   c. If higher, user enters top 10
+4. Recalculate top 10:
+   a. SELECT TOP 10 ORDER BY score DESC
+   b. Update cache
+5. Broadcast update via WebSocket:
+   a. Get all connected clients
+   b. Send scoreboard_update event
+6. Clients refresh scoreboard display
+
